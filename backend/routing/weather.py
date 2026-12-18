@@ -2,8 +2,11 @@
 
 Units are requested in mph and inches so risk.py can use them as they are.
 Rain is rain + showers (liquid, in/hr). Snow is snowfall (in/hr).
+The origin timezone is worked out offline with timezonefinder (no network call).
 """
 import hashlib
+import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -12,12 +15,16 @@ from django.core.cache import cache
 
 from .services import RoutingError
 
+log = logging.getLogger(__name__)
+
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 HOURLY = "wind_speed_10m,rain,showers,snowfall"
 CHUNK = 40          # locations per request, sent in parallel
 TIMEOUT = 30
 CACHE_SECONDS = 15 * 60
 MAX_FORECAST_DAYS = 15
+RETRY_STATUSES = (429, 500, 502, 503, 504)
+RETRY_DELAY_S = 1.5
 
 
 def _key(lat, lon):
@@ -33,7 +40,10 @@ def _cache_key(loc, start_date, end_date):
 
 
 def _fetch_chunk(chunk, start_date, end_date):
-    """One Open-Meteo request for up to CHUNK locations. Returns a list of entries."""
+    """One Open-Meteo request for up to CHUNK locations. Returns a list of entries.
+
+    Retries once after a short pause on a network error, 429 or 5xx.
+    """
     params = {
         "latitude": ",".join(str(c[0]) for c in chunk),
         "longitude": ",".join(str(c[1]) for c in chunk),
@@ -44,10 +54,24 @@ def _fetch_chunk(chunk, start_date, end_date):
         "start_date": start_date,
         "end_date": end_date,
     }
-    try:
-        resp = requests.get(OPEN_METEO_URL, params=params, timeout=TIMEOUT)
-    except requests.RequestException as exc:
-        raise RoutingError(f"Weather service unreachable: {exc}", status=502)
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = requests.get(OPEN_METEO_URL, params=params, timeout=TIMEOUT)
+        except requests.RequestException as exc:
+            log.warning("Open-Meteo request failed (attempt %s): %r", attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(RETRY_DELAY_S)
+                continue
+            raise RoutingError(f"Weather service unreachable: {exc}", status=502)
+        if resp.status_code in RETRY_STATUSES and attempt == 0:
+            log.warning("Open-Meteo %s, retrying: %s", resp.status_code, resp.text[:200])
+            time.sleep(RETRY_DELAY_S)
+            continue
+        break
+
+    if resp.status_code != 200:
+        log.warning("Open-Meteo %s: %s", resp.status_code, resp.text[:200])
     if resp.status_code == 429:
         raise RoutingError(
             "The weather service rate limit was reached. Wait a minute and try again, "
@@ -105,21 +129,30 @@ def weather_at(lat, lon, when, hourly):
     return {"wind_mph": rec["wind"][idx], "rain_in_hr": rec["rain"][idx], "snow_in_hr": rec["snow"][idx]}
 
 
+_tf = None
+
+
+def _finder():
+    """TimezoneFinder is loaded on first use to keep startup memory low."""
+    global _tf
+    if _tf is None:
+        from timezonefinder import TimezoneFinder
+        _tf = TimezoneFinder()
+    return _tf
+
+
 def origin_timezone(lat, lon):
-    """IANA timezone name for a point (used to read a departure time as local time)."""
+    """IANA timezone name for a point (used to read a departure time as local time).
+
+    Computed offline from the coordinates, so it cannot fail because of a network
+    problem or a rate limit.
+    """
     key = "tz:" + hashlib.md5(f"{round(lat, 1)},{round(lon, 1)}".encode()).hexdigest()
     hit = cache.get(key)
     if hit:
         return hit
-    try:
-        resp = requests.get(
-            OPEN_METEO_URL,
-            params={"latitude": lat, "longitude": lon, "hourly": "temperature_2m",
-                    "forecast_days": 1, "timezone": "auto"},
-            timeout=TIMEOUT,
-        )
-        name = resp.json()["timezone"]
-    except (requests.RequestException, ValueError, KeyError):
+    name = _finder().timezone_at(lat=lat, lng=lon)
+    if not name:
         raise RoutingError(
             "Could not work out the origin's timezone. Send the departure time with a "
             "UTC offset, e.g. 2026-12-13T08:00:00-06:00",
@@ -139,7 +172,7 @@ def date_window(etas, today=None, extend_to=None):
     start = min(etas).date()
     end = max(etas).date()
     limit = today + timedelta(days=MAX_FORECAST_DAYS)
-    if end > today + timedelta(days=MAX_FORECAST_DAYS):
+    if end > limit:
         raise RoutingError(
             f"Forecast is only available up to {MAX_FORECAST_DAYS} days ahead. "
             "Pick an earlier departure or a shorter trip."
